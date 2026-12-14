@@ -1,0 +1,396 @@
+---
+title: "Shared and fragmented meanings of nature: analysis code"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+This file reproduces every table and figure in the Results section of the paper.
+Each section below has the same number as the section of the paper it belongs to.
+
+**How to run it.** Open `analysis.Rmd` in RStudio and click *Knit*, or run
+`rmarkdown::render("analysis.Rmd", output_dir = "output")` from the repository folder.
+Figures are saved in `output/figures/` and tables in `output/tables/`.
+
+```{r setup, message = FALSE, warning = FALSE}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(patchwork)    # combines several ggplots into one figure
+library(tidytext)     # reorder_within(), used in Figure 2
+library(emmeans)      # planned contrasts
+library(dendextend)   # coloured dendrogram (Figure 4)
+library(RColorBrewer)
+
+source("R/functions.R")
+
+knitr::opts_chunk$set(fig.width = 10, fig.height = 6)
+```
+
+# Data
+
+Two input files are needed (see `data/README.md`):
+
+* `fact_coded_properties.csv`: one row per property response, coded by FACT
+  (columns `concept`, `participant`, `property`, `property_norm`, `code`).
+* `concept_domains.xlsx`: the theoretical domain of each concept.
+
+```{r load-data}
+fact <- read.csv("data/fact_coded_properties.csv")
+fact$concept <- clean_concept(fact$concept)
+
+domains <- readxl::read_xlsx("data/concept_domains.xlsx")
+domains$Concept <- clean_concept(domains$Concept)
+
+# Short names for the three domains
+short_names <- c(
+  "Core sensory-based nature concepts"                = "Sensory-based",
+  "Ecological & environmental science concepts"       = "Ecological",
+  "Socio-economic & political-environmental concepts" = "Socio-economic"
+)
+domains$Domain <- factor(short_names[domains$Cluster], levels = short_names)
+```
+
+# Indicators per concept
+
+For each concept we build an incidence matrix (properties x participants) from
+the FACT codes and compute the indicators listed in Table 1 of the paper.
+
+```{r indicators}
+concepts <- sort(unique(fact$concept))
+
+indicators <- lapply(concepts, function(cn) {
+  rows <- fact[fact$concept == cn, ]
+  mtI  <- incidence_matrix(rows$code, rows$participant)
+  cbind(Concept = cn, concept_indicators(mtI))
+})
+indicators <- bind_rows(indicators)
+
+# Proportions used in the paper
+indicators <- indicators %>%
+  mutate(Scut_Sobs = Scut / Sobs,          # recurrent core proportion
+         Q1_Sobs   = Q1 / Sobs,
+         Q2_Sobs   = Q2 / Sobs,
+         Rare_Sobs = (Q1 + Q2) / Sobs)     # rare-property proportion
+
+# Add the domain of each concept
+indicators <- left_join(indicators, domains[, c("Concept", "Domain")], by = "Concept")
+
+# "nature" is the focal concept: it is analysed apart (Section 4.4)
+nature    <- filter(indicators, Concept == "nature")
+main_data <- filter(indicators, Concept != "nature")
+
+table(main_data$Domain)   # should be 16, 16 and 15 concepts
+```
+
+A small helper for the descriptive tables: mean, median, SD and range of one
+variable in each domain.
+
+```{r describe-helper}
+describe_by_domain <- function(data, variables) {
+  data %>%
+    select(Domain, all_of(variables)) %>%
+    pivot_longer(-Domain, names_to = "Variable", values_to = "value") %>%
+    mutate(Variable = factor(Variable, levels = variables)) %>%
+    group_by(Variable, Domain) %>%
+    summarise(N      = n(),
+              Mean   = mean(value),
+              Median = median(value),
+              SD     = sd(value),
+              Min    = min(value),
+              Max    = max(value),
+              .groups = "drop") %>%
+    mutate(across(Mean:Max, ~ round(.x, 2)))
+}
+```
+
+# 4.1 Sampling effort (Table 2)
+
+```{r table2}
+table2 <- describe_by_domain(main_data, c("T", "U"))
+knitr::kable(table2)
+write.csv(table2, "output/tables/table2_sampling_effort.csv", row.names = FALSE)
+```
+
+# 4.2 Distributional profiles of the three domains
+
+## Normality check on raw scores
+
+The residuals of the raw-score ANOVAs depart from normality, which is why the
+models below are fitted on rank-transformed scores.
+
+```{r normality}
+indicators_tested <- c(Chao2BC = "Chao2BC", `Scut/Sobs` = "Scut_Sobs", Coverage = "Coverage")
+
+normality <- sapply(indicators_tested, function(v) {
+  raw_model <- aov(main_data[[v]] ~ main_data$Domain)
+  shapiro.test(residuals(raw_model))$p.value
+})
+knitr::kable(data.frame(Indicator = names(normality),
+                        Shapiro_Wilk_p = round(normality, 4)), row.names = FALSE)
+```
+
+## One-way ANOVAs on ranks (Table 3) and planned contrasts (Table 4)
+
+Contrast 1 compares sensory-based concepts with the mean of the two mediated
+domains, (1, -0.5, -0.5). Contrast 2 compares ecological with socio-economic
+concepts, (0, 1, -1). Cohen's d is the contrast estimate divided by the
+residual SD of the model, and F(1, 44) = t².
+
+```{r anova-contrasts}
+anova_rows    <- list()
+contrast_rows <- list()
+
+for (name in names(indicators_tested)) {
+  v <- indicators_tested[name]
+  main_data$rank_score <- rank(main_data[[v]])
+
+  model <- aov(rank_score ~ Domain, data = main_data)
+
+  # ---- ANOVA table with omega squared ----
+  tab <- summary(model)[[1]]     # row 1 = Domain, row 2 = Residuals
+  ss_domain <- tab$`Sum Sq`[1]
+  ss_resid  <- tab$`Sum Sq`[2]
+  ms_resid  <- tab$`Mean Sq`[2]
+  omega2 <- (ss_domain - tab$Df[1] * ms_resid) /
+            (ss_domain + ss_resid + ms_resid)
+
+  anova_rows[[name]] <- data.frame(
+    Indicator = name,
+    Source    = c("Domain", "Residuals"),
+    df        = tab$Df,
+    Sum_Sq    = round(tab$`Sum Sq`, 2),
+    Mean_Sq   = round(tab$`Mean Sq`, 2),
+    F         = round(tab$`F value`, 2),
+    p         = signif(tab$`Pr(>F)`, 3),
+    omega2    = c(round(omega2, 3), NA)
+  )
+
+  # ---- Planned contrasts ----
+  means <- emmeans(model, "Domain")
+  contr <- contrast(means, list(
+    "Sensory-based vs mediated"   = c(1, -0.5, -0.5),
+    "Ecological vs socio-economic" = c(0,  1,   -1)
+  ))
+  contr <- as.data.frame(summary(contr, infer = TRUE))
+
+  contrast_rows[[name]] <- data.frame(
+    Indicator = name,
+    Contrast  = contr$contrast,
+    Estimate  = round(contr$estimate, 2),
+    SE        = round(contr$SE, 2),
+    CI_lower  = round(contr$lower.CL, 2),
+    CI_upper  = round(contr$upper.CL, 2),
+    t         = round(contr$t.ratio, 2),
+    F         = round(contr$t.ratio^2, 2),
+    p         = signif(contr$p.value, 3),
+    d         = round(contr$estimate / sqrt(ms_resid), 2)
+  )
+}
+
+table3 <- bind_rows(anova_rows)
+table4 <- bind_rows(contrast_rows)
+
+knitr::kable(table3, caption = "Table 3. One-way ANOVAs on rank-transformed scores")
+knitr::kable(table4, caption = "Table 4. Planned contrasts on rank-transformed scores")
+
+write.csv(table3, "output/tables/table3_anova_ranks.csv",        row.names = FALSE)
+write.csv(table4, "output/tables/table4_planned_contrasts.csv",  row.names = FALSE)
+```
+
+## Descriptive indicators (Table 5)
+
+```{r table5}
+table5 <- describe_by_domain(main_data, c("Sobs", "Scut", "Q1", "Q2", "Rare_Sobs"))
+knitr::kable(table5)
+write.csv(table5, "output/tables/table5_descriptive_indicators.csv", row.names = FALSE)
+```
+
+## Figure 1
+
+```{r figure1, fig.width = 12}
+violin <- function(y, ylab) {
+  ggplot(main_data, aes(x = Domain, y = {{ y }}, fill = Domain)) +
+    geom_violin() +
+    geom_boxplot(width = 0.1, fill = "white", outlier.shape = NA) +
+    geom_jitter(width = 0.05, height = 0, size = 2, alpha = 0.8) +
+    scale_fill_brewer(palette = "Set2") +
+    labs(x = "Domain", y = ylab) +
+    theme_classic() +
+    theme(legend.position = "none")
+}
+
+figure1 <- (violin(Chao2BC,   expression(widehat(Chao2)[BC])) |
+            violin(Scut_Sobs, expression(S[cut] / S[obs]))    |
+            violin(Coverage,  expression(hat(C)))) +
+  plot_annotation(tag_levels = "A")
+
+figure1
+
+ggsave("output/figures/figure1.pdf", figure1, device = cairo_pdf,
+       width = 22.9, height = 14, units = "cm", scale = 1.4)
+```
+
+# 4.3 Distribution shape and the low-frequency tail
+
+## Table 6
+
+Mean proportion in each domain, with minimum and maximum.
+
+```{r table6}
+table6 <- describe_by_domain(main_data, c("Q1_Sobs", "Q2_Sobs", "Scut_Sobs")) %>%
+  mutate(Value = sprintf("%.2f (%.2f–%.2f)", Mean, Min, Max)) %>%
+  select(Variable, Domain, Value) %>%
+  pivot_wider(names_from = Domain, values_from = Value)
+
+knitr::kable(table6)
+write.csv(table6, "output/tables/table6_repertoire_composition.csv", row.names = FALSE)
+```
+
+## Figure 2
+
+Each bar is one concept. Concepts are ordered by their Q1 proportion within each domain.
+
+```{r figure2, fig.height = 8}
+figure2_data <- main_data %>%
+  mutate(order_key = Q1_Sobs) %>%
+  pivot_longer(c(Q1_Sobs, Q2_Sobs, Scut_Sobs),
+               names_to = "Part", values_to = "Proportion") %>%
+  mutate(Concept = reorder_within(Concept, by = order_key, within = Domain),
+         Part    = factor(Part, levels = c("Scut_Sobs", "Q2_Sobs", "Q1_Sobs")))
+
+figure2 <- ggplot(figure2_data, aes(x = Concept, y = Proportion, fill = Part)) +
+  geom_col(position = "stack", width = 0.6) +
+  facet_wrap(~ Domain, scales = "free_x") +
+  scale_x_reordered() +
+  scale_fill_brewer(palette = "Set1",
+                    labels = c(Q1_Sobs   = "Q1 Proportion",
+                               Q2_Sobs   = "Q2 Proportion",
+                               Scut_Sobs = "Recurrent Proportion ")) +
+  scale_y_continuous(breaks = seq(0, 1, 0.2), expand = c(0, 0)) +
+  labs(x = "Concepts", y = "Cumulative Proportion", fill = "Proportion") +
+  theme_minimal() +
+  theme(axis.text.x      = element_text(angle = 45, hjust = 1),
+        panel.grid.minor = element_blank(),
+        strip.background = element_rect(fill = "#f0f0f0", color = NA),
+        strip.text       = element_text(face = "bold"))
+
+figure2
+
+ggsave("output/figures/figure2.pdf", figure2, device = cairo_pdf,
+       width = 16.5, height = 20, units = "cm", scale = 1.4)
+```
+
+# 4.4 The concept *nature*
+
+## Table 7
+
+Value of *nature* and its percentile in each domain (percentage of concepts in
+that domain with a lower value).
+
+```{r table7}
+table7 <- data.frame(Indicator = names(indicators_tested),
+                     Nature    = round(unlist(nature[indicators_tested]), 2))
+
+for (d in levels(main_data$Domain)) {
+  in_domain <- main_data[main_data$Domain == d, ]
+  table7[[d]] <- sapply(indicators_tested, function(v)
+    percentile_below(in_domain[[v]], nature[[v]]))
+}
+
+knitr::kable(table7, row.names = FALSE)
+write.csv(table7, "output/tables/table7_nature_percentiles.csv", row.names = FALSE)
+
+# Observed counts for nature, quoted in the text
+nature[, c("T", "U", "Sobs", "Scut", "Q1", "Q2")]
+```
+
+## Figure 3
+
+The vertical black line marks the value of *nature*.
+
+```{r figure3, fig.width = 12}
+histogram <- function(y, xlab) {
+  ggplot(main_data, aes(x = {{ y }}, fill = Domain)) +
+    geom_histogram(bins = 12, colour = "white") +
+    geom_vline(data = nature, aes(xintercept = {{ y }}), linewidth = 0.8) +
+    facet_wrap(~ Domain, ncol = 1) +
+    scale_fill_brewer(palette = "Set2") +
+    labs(x = xlab, y = "") +
+    theme_classic() +
+    theme(legend.position = "none")
+}
+
+figure3 <- (histogram(Chao2BC,   expression(widehat(Chao2)[BC])) |
+            histogram(Scut_Sobs, expression(S[cut] / S[obs]))    |
+            histogram(Coverage,  expression(hat(C)))) +
+  plot_annotation(tag_levels = "A")
+
+figure3
+
+ggsave("output/figures/figure3.pdf", figure3, device = cairo_pdf,
+       width = 22.9, height = 14, units = "cm", scale = 1.4)
+```
+
+# 4.5 Hierarchical organization of the concepts (Figure 4)
+
+FACT codes are shared across concepts, so the same code can appear in several
+concepts. The matrix has one row per code and one column per concept; each cell is
+the number of participants who mentioned that property for that concept.
+Each column is divided by its total, distances are 1 − cosine similarity, and
+the 48 concepts (nature included) are clustered with average linkage.
+
+```{r figure4, fig.height = 10}
+# Count each participant once per property and concept
+property_counts <- fact %>%
+  distinct(concept, participant, code) %>%
+  count(code, concept)
+
+W <- xtabs(n ~ code + concept, data = property_counts)
+W <- unclass(W)
+W <- sweep(W, 2, colSums(W), "/")
+
+distances <- as.dist(1 - cosine_similarity(W))
+tree      <- hclust(distances, method = "average")
+dend      <- as.dendrogram(tree)
+
+# Colour each leaf by domain (nature in black)
+pal <- brewer.pal(3, "Set2")
+domain_colours <- c(
+  "Core sensory-based nature concepts"                = pal[1],
+  "Ecological & environmental science concepts"       = pal[2],
+  "Socio-economic & political-environmental concepts" = pal[3]
+)
+leaf_domain <- domains$Cluster[match(labels(dend), domains$Concept)]
+leaf_colour <- unname(domain_colours[leaf_domain])
+leaf_colour[labels(dend) == "nature"] <- "black"
+
+dend <- dend %>%
+  set("labels_col", leaf_colour) %>%
+  set("labels_cex", 0.6)
+
+plot_figure4 <- function() {
+  op <- par(mar = c(7, 4, 2, 5), xpd = NA)
+  on.exit(par(op))
+  plot(dend, horiz = TRUE)
+  legend(x = mean(par("usr")[1:2]),
+         y = grconvertY(0.01, from = "ndc", to = "user"),
+         xjust = 0.5, yjust = 0,
+         legend = names(domain_colours), fill = domain_colours,
+         border = NA, cex = 0.75, title = "Domain", bty = "n")
+}
+
+plot_figure4()
+
+pdf("output/figures/figure4.pdf", width = 16.5, height = 20,
+    pointsize = 24, useDingbats = FALSE, family = "Helvetica")
+plot_figure4()
+invisible(dev.off())
+```
+
+# Session information
+
+```{r session-info}
+sessionInfo()
+```
